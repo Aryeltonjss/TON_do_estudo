@@ -1,21 +1,239 @@
-import ctypes, math
+"""
+Night Shift PC - preset iPhone XR (calibrado no Galaxy Book4)
 
-def kelvin_to_rgb(k):
-    t = k / 100
-    r = 255 if t <= 66 else 329.698727446 * ((t - 60) ** -0.1332047592)
-    g = 99.4708025861 * math.log(t) - 161.1195681661 if t <= 66 else 288.1221695283 * ((t - 60) ** -0.0755148492)
-    b = 255 if t >= 66 else (0 if t <= 19 else 138.5177312231 * math.log(t - 10) - 305.0447927307)
-    return [max(0, min(255, c)) / 255 for c in (r, g, b)]
+Funcoes:
+- Icone na bandeja do sistema (clique duplo liga/desliga)
+- Atalho global: Ctrl + Alt + N
+- Iniciar com o Windows (opcional, pelo menu da bandeja)
+- Sliders de Verde e Azul para ajuste fino (salvos automaticamente)
+- Restaura a cor normal ao sair
 
-def set_temperature(kelvin):
-    r, g, b = kelvin_to_rgb(kelvin)
-    ramp = (ctypes.c_ushort * 256 * 3)()
+Dependencias:  pip install pystray pillow
+"""
+
+import ctypes
+import json
+import os
+import queue
+import sys
+import threading
+import tkinter as tk
+import winreg
+from ctypes import wintypes
+
+import pystray
+from PIL import Image, ImageDraw
+
+NOME_APP = "NightShiftPC"
+PRESET = {"verde": 90, "azul": 58}  # iPhone XR calibrado
+PASTA_CONFIG = os.path.join(os.getenv("APPDATA", "."), NOME_APP)
+ARQ_CONFIG = os.path.join(PASTA_CONFIG, "config.json")
+
+user32 = ctypes.windll.user32
+gdi32 = ctypes.windll.gdi32
+kernel32 = ctypes.windll.kernel32
+
+fila = queue.Queue()
+estado = {"ligado": True, "verde": PRESET["verde"], "azul": PRESET["azul"]}
+
+
+# ---------- Configuracao ----------
+def carregar_config():
+    try:
+        with open(ARQ_CONFIG, "r", encoding="utf-8") as f:
+            estado.update(json.load(f))
+    except Exception:
+        pass
+
+
+def salvar_config():
+    try:
+        os.makedirs(PASTA_CONFIG, exist_ok=True)
+        with open(ARQ_CONFIG, "w", encoding="utf-8") as f:
+            json.dump(estado, f)
+    except Exception:
+        pass
+
+
+# ---------- Cor da tela ----------
+def aplicar_cor(r, g, b):
+    rampa = (ctypes.c_ushort * 256 * 3)()
     for i in range(256):
-        ramp[0][i] = int(i * 257 * r)
-        ramp[1][i] = int(i * 257 * g)
-        ramp[2][i] = int(i * 257 * b)
-    hdc = ctypes.windll.user32.GetDC(0)
-    ctypes.windll.gdi32.SetDeviceGammaRamp(hdc, ctypes.byref(ramp))
+        rampa[0][i] = int(i * 257 * r)
+        rampa[1][i] = int(i * 257 * g)
+        rampa[2][i] = int(i * 257 * b)
+    hdc = user32.GetDC(0)
+    gdi32.SetDeviceGammaRamp(hdc, ctypes.byref(rampa))
+    user32.ReleaseDC(0, hdc)
 
-#set_temperature(3400)   # amarelado, estilo Night Shift
-set_temperature(6500) # volta ao normal
+
+def atualizar_tela():
+    if estado["ligado"]:
+        aplicar_cor(1.0, estado["verde"] / 100, estado["azul"] / 100)
+    else:
+        aplicar_cor(1.0, 1.0, 1.0)
+
+
+# ---------- Iniciar com o Windows ----------
+CHAVE_RUN = r"Software\Microsoft\Windows\CurrentVersion\Run"
+
+
+def comando_inicializacao():
+    if getattr(sys, "frozen", False):
+        return f'"{sys.executable}"'
+    pythonw = sys.executable.replace("python.exe", "pythonw.exe")
+    return f'"{pythonw}" "{os.path.abspath(__file__)}"'
+
+
+def inicia_com_windows():
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, CHAVE_RUN) as k:
+            winreg.QueryValueEx(k, NOME_APP)
+            return True
+    except OSError:
+        return False
+
+
+def definir_inicio_com_windows(ativar):
+    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, CHAVE_RUN, 0,
+                        winreg.KEY_SET_VALUE) as k:
+        if ativar:
+            winreg.SetValueEx(k, NOME_APP, 0, winreg.REG_SZ,
+                              comando_inicializacao())
+        else:
+            try:
+                winreg.DeleteValue(k, NOME_APP)
+            except OSError:
+                pass
+
+
+# ---------- Atalho global (Ctrl + Alt + N) ----------
+def thread_atalho():
+    MOD_ALT, MOD_CONTROL, MOD_NOREPEAT = 0x0001, 0x0002, 0x4000
+    if not user32.RegisterHotKey(None, 1, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
+                                 ord("N")):
+        return  # atalho ja usado por outro programa
+    msg = wintypes.MSG()
+    while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) != 0:
+        if msg.message == 0x0312:  # WM_HOTKEY
+            fila.put("alternar")
+
+
+# ---------- Icone da bandeja ----------
+def criar_icone(ligado):
+    img = Image.new("RGBA", (64, 64), (0, 0, 0, 0))
+    d = ImageDraw.Draw(img)
+    cor = (255, 196, 61, 255) if ligado else (140, 140, 140, 255)
+    d.ellipse((6, 6, 58, 58), fill=cor)
+    d.ellipse((22, 2, 70, 50), fill=(0, 0, 0, 0))  # recorte em forma de lua
+    return img
+
+
+def main():
+    # Impede abrir duas copias
+    mutex = kernel32.CreateMutexW(None, False, f"Global\\{NOME_APP}")
+    if kernel32.GetLastError() == 183:  # ERROR_ALREADY_EXISTS
+        sys.exit(0)
+
+    carregar_config()
+    atualizar_tela()
+
+    # Janela de ajustes (fica escondida; abre pela bandeja)
+    root = tk.Tk()
+    root.title("Night Shift PC")
+    root.geometry("320x230")
+    root.resizable(False, False)
+    root.protocol("WM_DELETE_WINDOW", root.withdraw)
+    root.withdraw()
+
+    def ao_mover(_=None):
+        estado["verde"] = verde.get()
+        estado["azul"] = azul.get()
+        salvar_config()
+        atualizar_tela()
+
+    tk.Label(root, text="Verde").pack(pady=(10, 0))
+    verde = tk.Scale(root, from_=70, to=100, orient="horizontal",
+                     length=260, command=ao_mover)
+    verde.set(estado["verde"])
+    verde.pack()
+
+    tk.Label(root, text="Azul").pack(pady=(10, 0))
+    azul = tk.Scale(root, from_=40, to=100, orient="horizontal",
+                    length=260, command=ao_mover)
+    azul.set(estado["azul"])
+    azul.pack()
+
+    def restaurar_preset():
+        verde.set(PRESET["verde"])
+        azul.set(PRESET["azul"])
+
+    tk.Button(root, text="Preset iPhone XR",
+              command=restaurar_preset).pack(pady=12)
+
+    # Acoes
+    icone = None
+
+    def alternar():
+        estado["ligado"] = not estado["ligado"]
+        salvar_config()
+        atualizar_tela()
+        if icone:
+            icone.icon = criar_icone(estado["ligado"])
+            icone.update_menu()
+
+    def sair():
+        aplicar_cor(1.0, 1.0, 1.0)
+        if icone:
+            icone.stop()
+        root.destroy()
+
+    def alternar_inicio(_icon=None, _item=None):
+        definir_inicio_com_windows(not inicia_com_windows())
+
+    # Menu da bandeja (roda em outra thread, entao so enfileira comandos)
+    menu = pystray.Menu(
+        pystray.MenuItem(
+            lambda item: "Desativar" if estado["ligado"] else "Ativar",
+            lambda: fila.put("alternar"), default=True),
+        pystray.MenuItem("Abrir ajustes", lambda: fila.put("abrir")),
+        pystray.MenuItem("Iniciar com o Windows", alternar_inicio,
+                         checked=lambda item: inicia_com_windows()),
+        pystray.MenuItem("Sair", lambda: fila.put("sair")),
+    )
+    icone = pystray.Icon(NOME_APP, criar_icone(estado["ligado"]),
+                         "Night Shift (Ctrl+Alt+N)", menu)
+    icone.run_detached()
+
+    threading.Thread(target=thread_atalho, daemon=True).start()
+
+    # Processa comandos na thread principal (necessario para o tkinter)
+    def processar_fila():
+        try:
+            while True:
+                cmd = fila.get_nowait()
+                if cmd == "alternar":
+                    alternar()
+                elif cmd == "abrir":
+                    root.deiconify()
+                    root.lift()
+                elif cmd == "sair":
+                    sair()
+                    return
+        except queue.Empty:
+            pass
+        root.after(100, processar_fila)
+
+    # Reaplica a cor a cada 30s (o Windows pode resetar apos suspender/trocar monitor)
+    def reaplicar():
+        if estado["ligado"]:
+            atualizar_tela()
+        root.after(30000, reaplicar)
+
+    root.after(100, processar_fila)
+    root.after(30000, reaplicar)
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    main()
