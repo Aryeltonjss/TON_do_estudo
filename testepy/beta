@@ -24,7 +24,7 @@ from ctypes import wintypes
 import pystray
 from PIL import Image, ImageDraw
 
-NOME_APP = "NightShiftPC"
+NOME_APP = "TonDoEstudo"
 PRESET = {"verde": 90, "azul": 58}  # iPhone XR calibrado
 PASTA_CONFIG = os.path.join(os.getenv("APPDATA", "."), NOME_APP)
 ARQ_CONFIG = os.path.join(PASTA_CONFIG, "config.json")
